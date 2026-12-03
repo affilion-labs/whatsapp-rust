@@ -253,11 +253,49 @@ impl Drop for ChatQueueReceiver {
 pub(crate) const CHAT_QUEUE_ITEMS: usize = 512;
 pub(crate) const CHAT_BYTES: usize = 16 * 1024 * 1024;
 const GLOBAL_CHAT_BYTES: usize = 32 * 1024 * 1024;
-pub(crate) const ACK_QUEUE_ITEMS: usize = 256;
-const ACK_BYTES: usize = 256 * 1024;
+// The ACK queue is shared by every chat and every receipt/notification of the
+// account, and a resumed offline batch can carry hundreds of stanzas that each
+// need a transport `<ack>`. At 256 entries (one batch plus change) a busy group
+// account overflowed it on resume: the connection recycled, the server
+// redelivered the same backlog, and the loop described above for chat lanes
+// repeated on the ACK queue. Each ACK is charged at least 1 KiB, so the byte
+// budget below bounds the same number of entries.
+pub(crate) const ACK_QUEUE_ITEMS: usize = 4096;
+pub(crate) const ACK_BYTES: usize = ACK_QUEUE_ITEMS * 1024;
 // Allow the worker, socket sender and completion wakeups to run. This is a
 // fixed scheduling allowance, never a wait for capacity or a processing result.
 pub(crate) const SATURATION_RETRY_TURNS: usize = 4;
+
+/// Point-in-time view of the deferred transport ACK budget.
+///
+/// Read with [`Client::inbound_ack_budget`](crate::Client::inbound_ack_budget).
+/// Unlike [`MemoryReport`](crate::MemoryReport) it only loads two counters, so it
+/// is cheap enough to poll while an offline backlog is draining. When
+/// `charged_bytes` reaches `capacity_bytes` (or `queued` reaches
+/// `queue_capacity`) the next ACK recycles the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundAckBudget {
+    /// Bytes charged by queued and in-flight ACKs (at least 1 KiB each).
+    pub charged_bytes: u64,
+    /// Total byte budget.
+    pub capacity_bytes: u64,
+    /// ACKs waiting in the worker's channel.
+    pub queued: usize,
+    /// Capacity of the worker's channel.
+    pub queue_capacity: usize,
+}
+
+impl InboundAckBudget {
+    /// The budget of a client that has not queued any ACK yet.
+    pub(crate) fn idle() -> Self {
+        Self {
+            charged_bytes: 0,
+            capacity_bytes: ACK_BYTES as u64,
+            queued: 0,
+            queue_capacity: ACK_QUEUE_ITEMS,
+        }
+    }
+}
 
 /// Some runtimes omit periodic reader yields. Saturation still needs an actual
 /// scheduling point before retrying, without waiting for the worker to finish.
@@ -358,6 +396,15 @@ impl QueueBudgets {
             GLOBAL_CHAT_BYTES.saturating_sub(self.chat.available()) as u64,
             ACK_BYTES.saturating_sub(self.ack.available()) as u64,
         )
+    }
+
+    /// Atomic loads only; never initializes the optional ACK worker.
+    pub(crate) fn ack_budget(&self) -> InboundAckBudget {
+        InboundAckBudget {
+            charged_bytes: ACK_BYTES.saturating_sub(self.ack.available()) as u64,
+            queued: self.ack_sender().map_or(0, async_channel::Sender::len),
+            ..InboundAckBudget::idle()
+        }
     }
 
     pub(crate) fn chat_budget(&self, chat: &wacore_binary::jid::Jid) -> Arc<ByteBudget> {
@@ -994,6 +1041,28 @@ mod tests {
         assert_eq!(global.available(), 1024);
         drop(sender);
         assert_eq!(global.available(), 2048);
+    }
+
+    #[test]
+    fn ack_budget_reports_charges_without_starting_the_worker() {
+        let queues = QueueBudgets::default();
+        assert_eq!(queues.ack_budget(), InboundAckBudget::idle());
+
+        let lease = reserve(&queues.ack, 100).expect("fresh budget has room");
+        let budget = queues.ack_budget();
+        assert_eq!(
+            budget.charged_bytes, 1024,
+            "ACKs are charged at least 1 KiB"
+        );
+        assert_eq!(budget.capacity_bytes, ACK_BYTES as u64);
+        assert_eq!(budget.queued, 0);
+        assert!(
+            queues.ack_sender().is_none(),
+            "reading must not start the worker"
+        );
+
+        drop(lease);
+        assert_eq!(queues.ack_budget().charged_bytes, 0);
     }
 }
 

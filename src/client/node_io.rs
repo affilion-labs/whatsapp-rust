@@ -3509,7 +3509,10 @@ mod tests {
         drop(rx.try_recv().unwrap());
         retry.await;
         assert!(rx.is_empty());
-        assert_eq!(client.inbound_queues().ack.available(), 256 * 1024);
+        assert_eq!(
+            client.inbound_queues().ack.available(),
+            crate::inbound_queue::ACK_BYTES
+        );
         assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
     }
 
@@ -3567,7 +3570,10 @@ mod tests {
             );
         }
         assert!(!shutdown.is_fired());
-        assert_eq!(client.inbound_queues().ack.available(), 256 * 1024);
+        assert_eq!(
+            client.inbound_queues().ack.available(),
+            crate::inbound_queue::ACK_BYTES
+        );
     }
 
     #[tokio::test]
@@ -3589,7 +3595,10 @@ mod tests {
         assert!(rx.is_empty());
         assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
         assert!(client.outbound_flush.try_track().is_some());
-        assert_eq!(client.inbound_queues().ack.available(), 256 * 1024);
+        assert_eq!(
+            client.inbound_queues().ack.available(),
+            crate::inbound_queue::ACK_BYTES
+        );
     }
 
     #[tokio::test]
@@ -3597,13 +3606,17 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         let largest = crate::test_alloc::min_max_block(usize::MAX, || {
             let tx = client.start_transport_ack_worker();
-            assert_eq!(tx.capacity(), Some(256));
+            assert_eq!(tx.capacity(), Some(crate::inbound_queue::ACK_QUEUE_ITEMS));
             tx.close();
         });
-        // Inline ACK slots reserve 14 KiB on a 64-bit host even when empty.
+        // The bounded channel preallocates its slots (16 B each on a 64-bit
+        // host), so an idle worker holds ACK_QUEUE_ITEMS * 16 B: 64 KiB at
+        // 4096 slots. That is the price of absorbing a resumed offline batch
+        // without recycling; see `ACK_QUEUE_ITEMS`.
+        let slots = crate::inbound_queue::ACK_QUEUE_ITEMS * 16;
         assert!(
-            largest <= 12 * 1024,
-            "idle ACK worker requested {largest} bytes"
+            largest <= slots,
+            "idle ACK worker requested {largest} bytes, more than its {slots} B of slots"
         );
     }
 
@@ -3665,7 +3678,10 @@ mod tests {
         assert_eq!(ack_node.tag(), "ack");
         assert!(ack_node.content_bytes().is_none());
         drop(ack);
-        assert_eq!(client.inbound_queues().ack.available(), 256 * 1024);
+        assert_eq!(
+            client.inbound_queues().ack.available(),
+            crate::inbound_queue::ACK_BYTES
+        );
     }
 
     #[tokio::test(start_paused = true)]

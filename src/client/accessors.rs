@@ -362,6 +362,15 @@ impl Client {
         snapshot
     }
 
+    /// Current use of the deferred transport ACK budget. Two atomic loads, no
+    /// locks: safe to poll often, including during an offline drain. See
+    /// [`InboundAckBudget`](crate::InboundAckBudget).
+    pub fn inbound_ack_budget(&self) -> crate::InboundAckBudget {
+        self.inbound_queues
+            .get()
+            .map_or_else(crate::InboundAckBudget::idle, |q| q.ack_budget())
+    }
+
     /// Entry counts plus estimated retained heap bytes for the client's
     /// internal collections. See [`MemoryReport`] for the semantics of the
     /// byte figures.
